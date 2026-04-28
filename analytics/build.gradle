@@ -1,0 +1,74 @@
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.android'
+    id 'maven-publish'
+}
+
+android {
+    namespace 'com.tapemetric.analytics'
+    compileSdk 34
+
+    defaultConfig {
+        minSdk 21
+        consumerProguardFiles "consumer-rules.pro"
+        buildConfigField "String", "SDK_VERSION", '"1.0.0"'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            consumerProguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+dependencies {
+    // Kotlin stdlib only — keep transitive deps minimal.
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    implementation 'androidx.lifecycle:lifecycle-process:2.7.0'
+
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            release(MavenPublication) {
+                groupId = 'com.tapemetric'
+                artifactId = 'analytics'
+                version = '1.0.0'
+
+                from components.release
+
+                pom {
+                    name = 'Tapemetric Analytics'
+                    description = 'OTT analytics SDK for Android — playback, engagement, QoS, revenue.'
+                    url = 'https://tapemetric.com'
+                    licenses {
+                        license {
+                            name = 'MIT License'
+                            url = 'https://opensource.org/licenses/MIT'
+                        }
+                    }
+                    developers {
+                        developer {
+                            id = 'tapemetric'
+                            name = 'Tapemetric'
+                            email = 'sdk@tapemetric.com'
+                        }
+                    }
+                    scm {
+                        connection = 'scm:git:git://github.com/tapemetric/analytics-android.git'
+                        url = 'https://github.com/tapemetric/analytics-android'
+                    }
+                }
+            }
+        }
+    }
+}
