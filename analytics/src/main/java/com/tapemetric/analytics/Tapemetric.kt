@@ -57,6 +57,23 @@ data class PlaybackState(
     val bitrateKbps: Int? = null,
 )
 
+/**
+ * Mutable live-match context. While a match is active, every event the SDK
+ * emits is auto-stamped with these fields so analytics queries can group
+ * by phase and correlate viewer behavior with what was on screen.
+ *
+ * `getLatencyMs` is invoked per event so heartbeats reflect current
+ * live-edge drift rather than a stale measurement.
+ */
+data class LiveMatchContext(
+    val matchId: String,
+    var phase: String? = null,
+    var matchClockSec: Int? = null,
+    var scoreA: Int? = null,
+    var scoreB: Int? = null,
+    val getLatencyMs: (() -> Int?)? = null,
+)
+
 object Tapemetric {
 
     private const val PREFS_NAME = "tapemetric_analytics"
@@ -74,6 +91,9 @@ object Tapemetric {
     @Volatile private var sessionTouchedAt: Long = 0L
     @Volatile private var userId: String? = null
     @Volatile private var userPlan: PlanType? = null
+    @Volatile private var liveMatch: LiveMatchContext? = null
+    @Volatile private var liveSegment: String? = null
+    @Volatile private var liveSegmentIndex: Int? = null
 
     private val queue = CopyOnWriteArrayList<JSONObject>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -201,6 +221,236 @@ object Tapemetric {
         enqueue("page_view", properties = properties?.let { JSONObject(it) })
     }
 
+    // ── Live sports ─────────────────────────────────────────────────────
+
+    /** Begin tracking a live match. Subsequent events are stamped with this context. */
+    @JvmStatic
+    fun startLiveMatch(ctx: LiveMatchContext) {
+        liveMatch = ctx
+        enqueue(
+            "live_join",
+            content = TrackContent(contentId = ctx.matchId, contentType = "live"),
+        )
+    }
+
+    /** Update the active match — score, phase, or match clock. No event is fired. */
+    @JvmStatic
+    fun updateLiveMatch(
+        phase: String? = null,
+        matchClockSec: Int? = null,
+        scoreA: Int? = null,
+        scoreB: Int? = null,
+    ) {
+        val current = liveMatch ?: return
+        if (phase != null) current.phase = phase
+        if (matchClockSec != null) current.matchClockSec = matchClockSec
+        if (scoreA != null) current.scoreA = scoreA
+        if (scoreB != null) current.scoreB = scoreB
+    }
+
+    /** Emit a marker event — goal, wicket, half-time, ad-break, manual. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackLiveMarker(kind: String, label: String, properties: Map<String, Any>? = null) {
+        val props = JSONObject().put("kind", kind).put("label", label)
+        properties?.forEach { (k, v) -> props.put(k, v) }
+        enqueue(
+            "live_marker",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** Cricket marker: wicket | boundary | six | innings_break | over_complete | milestone. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackCricketEvent(
+        kind: String,
+        label: String,
+        runs: Int? = null,
+        wickets: Int? = null,
+        overs: Double? = null,
+    ) {
+        if (runs != null) liveMatch?.scoreA = runs
+        val props = JSONObject().put("kind", kind).put("label", label)
+        runs?.let { props.put("runs", it) }
+        wickets?.let { props.put("wickets", it) }
+        overs?.let { props.put("overs", it) }
+        enqueue(
+            "live_marker",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** Football marker: goal | yellow_card | red_card | penalty | half_time | full_time | substitution. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackFootballEvent(
+        kind: String,
+        label: String,
+        minute: Int? = null,
+        homeScore: Int? = null,
+        awayScore: Int? = null,
+    ) {
+        liveMatch?.let { m ->
+            if (homeScore != null) m.scoreA = homeScore
+            if (awayScore != null) m.scoreB = awayScore
+            if (minute != null) m.matchClockSec = minute * 60
+        }
+        val props = JSONObject().put("kind", kind).put("label", label)
+        minute?.let { props.put("minute", it) }
+        homeScore?.let { props.put("home_score", it) }
+        awayScore?.let { props.put("away_score", it) }
+        enqueue(
+            "live_marker",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** End the active live match. Call when the viewer leaves the stream. */
+    @JvmStatic
+    fun stopLiveMatch() {
+        val m = liveMatch ?: return
+        enqueue(
+            "live_leave",
+            content = TrackContent(contentId = m.matchId, contentType = "live"),
+        )
+        liveMatch = null
+    }
+
+    // ── Live shows / events ─────────────────────────────────────────────
+
+    /** Begin tracking a live show (concert, awards, talk show, election, watch party). */
+    @JvmStatic
+    @JvmOverloads
+    fun startLiveShow(
+        eventId: String,
+        segment: String? = null,
+        segmentIndex: Int? = null,
+        getLatencyMs: (() -> Int?)? = null,
+    ) {
+        liveMatch = LiveMatchContext(
+            matchId = eventId,
+            phase = segment,
+            getLatencyMs = getLatencyMs,
+        )
+        liveSegment = segment
+        liveSegmentIndex = segmentIndex
+        enqueue(
+            "live_join",
+            content = TrackContent(contentId = eventId, contentType = "live"),
+        )
+    }
+
+    /** Switch to a new segment. Fires a segment_start marker. */
+    @JvmStatic
+    @JvmOverloads
+    fun setSegment(segment: String, index: Int? = null) {
+        if (liveMatch == null) return
+        liveSegment = segment
+        liveSegmentIndex = index ?: ((liveSegmentIndex ?: -1) + 1)
+        liveMatch?.phase = segment
+        val props = JSONObject()
+            .put("kind", "segment_start")
+            .put("label", segment)
+        liveSegmentIndex?.let { props.put("segment_index", it) }
+        enqueue(
+            "live_marker",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** Audience vote. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackVote(option: String, properties: Map<String, Any>? = null) {
+        val props = JSONObject().put("option", option)
+        properties?.forEach { (k, v) -> props.put(k, v) }
+        enqueue(
+            "vote",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** Poll response (multi-choice with poll id for grouping). */
+    @JvmStatic
+    @JvmOverloads
+    fun trackPoll(pollId: String, choice: String, properties: Map<String, Any>? = null) {
+        val props = JSONObject().put("poll_id", pollId).put("choice", choice)
+        properties?.forEach { (k, v) -> props.put(k, v) }
+        enqueue(
+            "poll_response",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** Lightweight reaction (heart, fire, clap). */
+    @JvmStatic
+    @JvmOverloads
+    fun trackReaction(kind: String, properties: Map<String, Any>? = null) {
+        val props = JSONObject().put("kind", kind)
+        properties?.forEach { (k, v) -> props.put(k, v) }
+        enqueue(
+            "reaction",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** Chat message — metadata only, never the body. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackChatMessage(properties: Map<String, Any>? = null) {
+        enqueue(
+            "chat_message",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = properties?.let { JSONObject(it) },
+        )
+    }
+
+    /** Tip / donation / super-chat with INR amount. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackDonation(amountInr: Double, properties: Map<String, Any>? = null) {
+        enqueue(
+            "donation",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = properties?.let { JSONObject(it) },
+            extras = mapOf("revenue_inr" to amountInr),
+        )
+    }
+
+    /** Generic show marker — winner announced, encore, host change. */
+    @JvmStatic
+    @JvmOverloads
+    fun trackShowMarker(kind: String, label: String, properties: Map<String, Any>? = null) {
+        val props = JSONObject().put("kind", kind).put("label", label)
+        properties?.forEach { (k, v) -> props.put(k, v) }
+        enqueue(
+            "live_marker",
+            content = liveMatch?.let { TrackContent(contentId = it.matchId, contentType = "live") },
+            properties = props,
+        )
+    }
+
+    /** End the live show context. */
+    @JvmStatic
+    fun stopLiveShow() {
+        val m = liveMatch ?: return
+        enqueue(
+            "live_leave",
+            content = TrackContent(contentId = m.matchId, contentType = "live"),
+        )
+        liveMatch = null
+        liveSegment = null
+        liveSegmentIndex = null
+    }
+
     /** Force a flush. Call when going to background if you've disabled auto-flush. */
     @JvmStatic
     fun flush(useBeacon: Boolean = false) {
@@ -285,6 +535,25 @@ object Tapemetric {
             properties?.let { put("properties", it) }
             extras?.forEach { (k, v) -> put(k, v) }
             put("context", JSONObject().put("device_type", deviceType()))
+
+            // Auto-stamp live match context onto every event while a match is active.
+            liveMatch?.let { m ->
+                put("live_event_id", m.matchId)
+                m.phase?.let { put("live_phase", it) }
+                m.matchClockSec?.let { put("live_match_clock_sec", it) }
+                m.scoreA?.let { put("live_score_a", it) }
+                m.scoreB?.let { put("live_score_b", it) }
+                try {
+                    m.getLatencyMs?.invoke()?.let { lat ->
+                        if (lat >= 0) put("live_latency_ms", lat)
+                    }
+                } catch (e: Exception) {
+                    // don't break event capture
+                }
+            }
+            // Live show segment auto-stamp
+            liveSegment?.let { put("live_segment", it) }
+            liveSegmentIndex?.let { put("live_segment_index", it) }
         }
 
         queue.add(event)

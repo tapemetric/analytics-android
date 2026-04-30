@@ -1,6 +1,6 @@
 # Tapemetric Analytics — Android SDK
 
-OTT analytics SDK for Android phones, tablets, and Android TV.
+video analytics SDK for Android phones, tablets, and Android TV.
 
 ## Requirements
 
